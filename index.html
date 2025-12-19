@@ -1,0 +1,448 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+    <title>volumeshader_bm_optimized</title>
+    <style>
+        body {
+            background: #131115;
+            margin: 0;
+            padding: 0;
+            overflow: hidden;
+            width: 100vw;
+            height: 100vh;
+            /* Prevent native touch actions like pull-to-refresh */
+            touch-action: none;
+        }
+        #main {
+            position: absolute;
+            top: 0;
+            left: 0;
+            width: 100%;
+            height: 100%;
+            z-index: 0;
+        }
+        canvas {
+            display: block;
+            width: 100%;
+            height: 100%;
+        }
+        /* UI Elements overlay */
+        #btn {
+            position: fixed;
+            left: 10px;
+            top: 10px;
+            z-index: 10;
+            padding: 8px 12px;
+            background: rgba(255,255,255,0.8);
+            border: none;
+            cursor: pointer;
+            font-family: monospace;
+            font-weight: bold;
+        }
+        #config {
+            position: fixed;
+            left: 10px;
+            top: 50px;
+            display: none;
+            z-index: 10;
+            background: rgba(0,0,0,0.8);
+            padding: 10px;
+            border-radius: 4px;
+        }
+        textarea {
+            background: #222;
+            color: #0f0;
+            border: 1px solid #444;
+            font-family: monospace;
+            width: 300px;
+            height: 150px;
+        }
+        .controls button {
+            margin-top: 5px;
+            cursor: pointer;
+            padding: 5px 10px;
+        }
+    </style>
+</head>
+<body>
+
+<div id="main">
+    <canvas id="c1"></canvas>
+</div>
+
+<button id="btn">CONFIG</button>
+
+<div id="config">
+    <textarea id="kernel" spellcheck="false"></textarea>
+    <div class="controls">
+        <button id="apply">APPLY</button>
+        <button id="cancle">CANCEL</button>
+    </div>
+</div>
+
+<script>
+    // --- Configuration & State ---
+    const canvas = document.getElementById('c1');
+    const gl = canvas.getContext('webgl', { 
+        alpha: false, 
+        depth: false, 
+        antialias: false,
+        powerPreference: "high-performance" 
+    });
+    
+    // Performance Tweak: Limit DPR to 1.5. 
+    const MAX_DPR = 1.5; 
+    
+    let ang1 = 2.8;
+    let ang2 = 0.4;
+    let len = 1.6;
+    let cenx = 0.0, ceny = 0.0, cenz = 0.0;
+    
+    // Mouse State
+    let mouse = { x: 0, y: 0, downLeft: false, downRight: false, lastX: 0, lastY: 0 };
+    
+    // Touch State (Restored Multi-touch)
+    let touchState = {
+        count: 0,
+        lastX: 0, lastY: 0, // 1 finger
+        lastDist: 0,        // 2 fingers zoom
+        lastMidX: 0, lastMidY: 0 // 2 fingers pan
+    };
+
+    // Default Kernel
+    let KERNEL = `
+    float kernal(vec3 ver) {
+        vec3 a = ver;
+        float b, c, d;
+        for(int i=0; i<5; i++){
+            b = length(a);
+            if(b > 6.0) break;
+            
+            c = atan(a.y, a.x) * 8.0;
+            d = acos(a.z / b) * 8.0;
+            
+            b = b*b; b = b*b; b = b*b; // b^8
+            
+            a = vec3(b * sin(d) * cos(c), b * sin(d) * sin(c), b * cos(d)) + ver;
+        }
+        return 4.0 - dot(a, a);
+    }`;
+
+    // --- Shaders ---
+    const VSHADER_SOURCE = `
+        attribute vec4 position;
+        varying vec3 dir;
+        uniform vec3 right, forward, up;
+        uniform float aspect;
+        void main() {
+            gl_Position = position;
+            dir = forward + right * position.x * aspect + up * position.y;
+        }
+    `;
+
+    const FSHADER_HEADER = `
+        precision highp float;
+        uniform vec3 right, forward, up, origin;
+        uniform float len; 
+        varying vec3 dir;
+        
+        #define PI 3.14159265
+        const int MAX_STEPS = 200; 
+        const float STEP_SIZE = 0.004;
+        const int SOLVER_STEPS = 5; 
+    `;
+
+    const FSHADER_LOGIC = `
+        float kernal(vec3 ver);
+
+        void main() {
+            vec3 p = origin;
+            float v1 = kernal(p);
+            float v2 = v1;
+            float t = 0.0;
+            bool hit = false;
+            
+            for(int k=0; k<MAX_STEPS; k++) {
+                t += STEP_SIZE * len;
+                p = origin + dir * t;
+                v1 = kernal(p);
+                
+                if(v1 > 0.0 && v2 < 0.0) { 
+                    hit = true;
+                    break;
+                }
+                if(v1 > 0.0) { 
+                     hit = true;
+                     break;
+                }
+                v2 = v1;
+            }
+
+            vec3 color = vec3(0.0);
+
+            if(hit) {
+                float t0 = t - STEP_SIZE * len;
+                float t1 = t;
+                float tm;
+                for(int i=0; i<SOLVER_STEPS; i++) {
+                    tm = (t0 + t1) * 0.5;
+                    if(kernal(origin + dir * tm) > 0.0) t1 = tm; else t0 = tm;
+                }
+                t = t1;
+                vec3 pos = origin + dir * t;
+                
+                float eps = t * 0.001; 
+                vec3 n;
+                n.x = kernal(vec3(pos.x - eps, pos.y, pos.z)) - kernal(vec3(pos.x + eps, pos.y, pos.z));
+                n.y = kernal(vec3(pos.x, pos.y - eps, pos.z)) - kernal(vec3(pos.x, pos.y + eps, pos.z));
+                n.z = kernal(vec3(pos.x, pos.y, pos.z - eps)) - kernal(vec3(pos.x, pos.y, pos.z + eps));
+                n = normalize(n);
+
+                vec3 vDir = normalize(dir); 
+                float rDist = dot(pos,pos); 
+                vec3 baseCol;
+                baseCol.x = sin(rDist * 10.0) * 0.5 + 0.5;
+                baseCol.y = sin(rDist * 10.0 + 2.05) * 0.5 + 0.5;
+                baseCol.z = sin(rDist * 10.0 - 2.05) * 0.5 + 0.5;
+
+                float light = max(0.0, dot(n, vec3(0.577))); 
+                float rim = 1.0 - max(0.0, dot(-vDir, n));
+                rim = pow(rim, 3.0);
+                
+                color = baseCol * (light * 0.8 + 0.2) + rim * 0.3;
+            }
+
+            gl_FragColor = vec4(color, 1.0);
+        }
+    `;
+
+    // --- WebGL Helpers ---
+    let program, buffer;
+    let locations = {};
+
+    function compile(kCode) {
+        const vs = gl.createShader(gl.VERTEX_SHADER);
+        gl.shaderSource(vs, VSHADER_SOURCE);
+        gl.compileShader(vs);
+        
+        const fs = gl.createShader(gl.FRAGMENT_SHADER);
+        gl.shaderSource(fs, FSHADER_HEADER + kCode + FSHADER_LOGIC);
+        gl.compileShader(fs);
+        
+        if (!gl.getShaderParameter(fs, gl.COMPILE_STATUS)) {
+            console.error(gl.getShaderInfoLog(fs));
+            alert("Shader Error. Check console.");
+            return;
+        }
+
+        const prog = gl.createProgram();
+        gl.attachShader(prog, vs);
+        gl.attachShader(prog, fs);
+        gl.linkProgram(prog);
+        gl.useProgram(prog);
+
+        program = prog;
+        
+        locations = {
+            position: gl.getAttribLocation(program, 'position'),
+            right: gl.getUniformLocation(program, 'right'),
+            forward: gl.getUniformLocation(program, 'forward'),
+            up: gl.getUniformLocation(program, 'up'),
+            origin: gl.getUniformLocation(program, 'origin'),
+            aspect: gl.getUniformLocation(program, 'aspect'),
+            len: gl.getUniformLocation(program, 'len'),
+        };
+
+        gl.enableVertexAttribArray(locations.position);
+        gl.vertexAttribPointer(locations.position, 2, gl.FLOAT, false, 0, 0);
+    }
+
+    function init() {
+        const vertices = new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]);
+        buffer = gl.createBuffer();
+        gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
+        gl.bufferData(gl.ARRAY_BUFFER, vertices, gl.STATIC_DRAW);
+
+        compile(KERNEL);
+        resize();
+        
+        document.getElementById("kernel").value = KERNEL;
+        requestAnimationFrame(loop);
+    }
+
+    function resize() {
+        const dpr = Math.min(window.devicePixelRatio || 1, MAX_DPR);
+        const w = window.innerWidth;
+        const h = window.innerHeight;
+        
+        canvas.width = Math.round(w * dpr);
+        canvas.height = Math.round(h * dpr);
+        gl.viewport(0, 0, canvas.width, canvas.height);
+    }
+
+    function updateCamera() {
+        const cx = Math.cos(ang1);
+        const sx = Math.sin(ang1);
+        const cy = Math.cos(ang2);
+        const sy = Math.sin(ang2);
+
+        const fwd = [-cx * cy, -sy, -sx * cy];
+        const rgt = [sx, 0, -cx];
+        const upv = [-sy * cx, cy, -sy * sx]; 
+        
+        const ox = len * -fwd[0] + cenx;
+        const oy = len * -fwd[1] + ceny;
+        const oz = len * -fwd[2] + cenz;
+
+        gl.uniform3fv(locations.forward, fwd);
+        gl.uniform3fv(locations.right, rgt);
+        gl.uniform3fv(locations.up, upv);
+        gl.uniform3fv(locations.origin, [ox, oy, oz]);
+        gl.uniform1f(locations.len, len);
+        
+        const aspect = canvas.width / canvas.height;
+        gl.uniform1f(locations.aspect, aspect);
+    }
+
+    function loop() {
+        ang1 += 0.001; 
+        updateCamera();
+        gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+        requestAnimationFrame(loop);
+    }
+
+    // --- Helper Math for Touch ---
+    function getDist(t1, t2) {
+        const dx = t1.clientX - t2.clientX;
+        const dy = t1.clientY - t2.clientY;
+        return Math.sqrt(dx*dx + dy*dy);
+    }
+
+    function getMid(t1, t2) {
+        return {
+            x: (t1.clientX + t2.clientX) / 2,
+            y: (t1.clientY + t2.clientY) / 2
+        };
+    }
+
+    // --- Events ---
+    window.addEventListener('resize', resize);
+
+    document.addEventListener('mousedown', e => {
+        if(e.button === 0) mouse.downLeft = true;
+        if(e.button === 2) mouse.downRight = true;
+        mouse.lastX = e.clientX;
+        mouse.lastY = e.clientY;
+    });
+    document.addEventListener('mouseup', () => {
+        mouse.downLeft = false;
+        mouse.downRight = false;
+    });
+    document.addEventListener('contextmenu', e => e.preventDefault());
+    document.addEventListener('mousemove', e => {
+        const dx = e.clientX - mouse.lastX;
+        const dy = e.clientY - mouse.lastY;
+        
+        if (mouse.downLeft) {
+            ang1 += dx * 0.005;
+            ang2 += dy * 0.005;
+        }
+        if (mouse.downRight) {
+            const s = len * 0.002;
+            cenx -= dx * Math.sin(ang1) * s; 
+            ceny += dy * s; 
+            cenz += dx * Math.cos(ang1) * s;
+        }
+        mouse.lastX = e.clientX;
+        mouse.lastY = e.clientY;
+    });
+    document.addEventListener('wheel', e => {
+        len *= Math.exp(e.deltaY * 0.001);
+    }, {passive: true});
+
+    // --- Restored & Optimized Touch Logic ---
+    document.addEventListener('touchstart', e => {
+        touchState.count = e.touches.length;
+        if (e.touches.length === 1) {
+            // 1 Finger: Rotate
+            touchState.lastX = e.touches[0].clientX;
+            touchState.lastY = e.touches[0].clientY;
+        } else if (e.touches.length === 2) {
+            // 2 Fingers: Pan & Zoom
+            touchState.lastDist = getDist(e.touches[0], e.touches[1]);
+            const mid = getMid(e.touches[0], e.touches[1]);
+            touchState.lastMidX = mid.x;
+            touchState.lastMidY = mid.y;
+        }
+    }, {passive: false});
+
+    document.addEventListener('touchmove', e => {
+        e.preventDefault(); // Stop scrolling
+        
+        if (e.touches.length === 1 && touchState.count === 1) {
+            // Rotate
+            const dx = e.touches[0].clientX - touchState.lastX;
+            const dy = e.touches[0].clientY - touchState.lastY;
+            ang1 += dx * 0.005;
+            ang2 += dy * 0.005;
+            touchState.lastX = e.touches[0].clientX;
+            touchState.lastY = e.touches[0].clientY;
+        } else if (e.touches.length === 2) {
+            // Pan & Zoom logic similar to original but cleaner
+            const currentDist = getDist(e.touches[0], e.touches[1]);
+            const mid = getMid(e.touches[0], e.touches[1]);
+            
+            // 1. Zoom (Ratio of distance)
+            if (touchState.lastDist > 0) {
+                const scale = touchState.lastDist / currentDist;
+                len *= scale;
+            }
+            
+            // 2. Pan (Movement of midpoint)
+            const dx = mid.x - touchState.lastMidX;
+            const dy = mid.y - touchState.lastMidY;
+            const s = len * 0.002; // Pan speed relative to zoom
+            
+            cenx -= dx * Math.sin(ang1) * s; 
+            ceny += dy * s; 
+            cenz += dx * Math.cos(ang1) * s;
+
+            // Update state
+            touchState.lastDist = currentDist;
+            touchState.lastMidX = mid.x;
+            touchState.lastMidY = mid.y;
+        }
+        // Update count to handle gesture changes gracefully
+        touchState.count = e.touches.length;
+    }, {passive: false});
+
+    document.addEventListener('touchend', e => {
+        touchState.count = e.touches.length;
+        if (e.touches.length === 1) {
+            touchState.lastX = e.touches[0].clientX;
+            touchState.lastY = e.touches[0].clientY;
+        }
+    });
+
+    const btn = document.getElementById('btn');
+    const config = document.getElementById('config');
+    btn.onclick = () => {
+        const isHidden = config.style.display === 'none';
+        config.style.display = isHidden ? 'block' : 'none';
+        btn.innerText = isHidden ? 'HIDE' : 'CONFIG';
+    };
+    
+    document.getElementById('apply').onclick = () => {
+        KERNEL = document.getElementById('kernel').value;
+        compile(KERNEL);
+    };
+    document.getElementById('cancle').onclick = () => {
+         document.getElementById('kernel').value = KERNEL;
+    };
+
+    init();
+</script>
+</body>
+</html>
